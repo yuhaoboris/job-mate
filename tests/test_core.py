@@ -44,8 +44,18 @@ class Workspace(unittest.TestCase):
         self.run = result['result']['id']
         return result
 
-    def screen(self, target=None, result='qualified'):
-        return self.call('record', runId=self.run, kind='screen', target=target or self.target, result=result, reasons=['Visible JD and synthetic resume match'])
+    def screen(self, target=None, result='qualified', facts=None):
+        return self.call('record', runId=self.run, kind='screen', target=target or self.target, result=result,
+                         reasons=['Visible responsibilities and transferable synthetic experience'],
+                         facts={'source': 'list', 'activity': '今日活跃'} if facts is None else facts)
+
+    def visit(self, kind='list', outcome='loaded', **kwargs):
+        checkpoint = kwargs.pop('checkpoint', None)
+        reservation = self.call('reserve_visit', runId=self.run, kind=kind, **kwargs)['result']
+        observed = {'checkpoint': checkpoint} if checkpoint and outcome == 'loaded' else {}
+        self.call('finish_page', runId=self.run, pageActionId=reservation['id'], status=outcome,
+                  evidence='Synthetic page has settled', **observed)
+        return reservation
 
     def prepare(self, kind='greet', target=None, **kw):
         return self.call('prepare', runId=self.run, target=target or self.target, kind=kind, text=kw.pop('text', 'Synthetic greeting'), **kw)['result']['id']
@@ -107,6 +117,20 @@ class Workspace(unittest.TestCase):
     def test_qualified_screen_is_required(self):
         self.begin(); self.screen(result='pending')
         self.assertProblem('SCREEN_REQUIRED', 'prepare', runId=self.run, target=self.target, kind='greet', text='hello')
+
+    def test_relevance_does_not_grant_contact_and_activity_needs_page_evidence(self):
+        self.begin()
+        self.screen(result='related')
+        self.assertEqual(self.call('snapshot')['records'][0]['status'], 'related')
+        self.assertProblem('SCREEN_REQUIRED', 'prepare', runId=self.run, target=self.target, kind='greet', text='hello')
+        self.screen(facts={'source': 'list'})
+        self.assertProblem('ACTIVITY_REQUIRED', 'prepare', runId=self.run, target=self.target, kind='greet', text='hello')
+        # A non-default label can meet this user's explicit time window.
+        self.screen(facts={'source': 'detail', 'activity': '10天前活跃', 'activityBasis': 'Synthetic user explicitly allows 12 days'})
+        attempt = self.prepare()
+        self.screen(result='pending')
+        self.assertProblem('SCREEN_REQUIRED', 'guard', runId=self.run, attemptId=attempt,
+                           target=self.target, text='Synthetic greeting')
 
     def test_other_job_at_same_company_can_receive_its_first_greeting(self):
         self.begin()
@@ -197,6 +221,7 @@ class Workspace(unittest.TestCase):
                     attempt = self.prepare('resume', text=digest, requestEvidence='HR asks for the resume')
                     self.call('guard', runId=self.run, attemptId=attempt, target=self.target, text=digest)
                     self.call('finish', runId=self.run, attemptId=attempt, status='sent', evidence='Attachment delivered')
+                    self.time.return_value += 60
                 self.assertEqual(self.call('snapshot')['attempts'][-1]['requestEvidence'], 'HR asks for the resume')
 
     def test_request_does_not_bypass_uncertain_send_or_hash_check(self):
@@ -244,11 +269,11 @@ class Workspace(unittest.TestCase):
         self.assertEqual(decisions[0]['id'], updated['id'])
         self.assertEqual(decisions[0]['question'], 'Pick Wed 15:00 or Thu 10:00?')
 
-    def test_compact_snapshot_search_quota_and_failed_count(self):
+    def test_compact_snapshot_page_timing_and_failed_count(self):
         self.call('stage_resume', source=str(self.resume), extractedText='Sensitive full text')
         self.call('configure', revision=1, profile=self.profile)
         self.begin()
-        self.call('reserve_visit', runId=self.run, kind='list')
+        self.visit()
         self.screen()
         attempt = self.prepare()
         self.call('finish', runId=self.run, attemptId=attempt, status='failed_no_send', evidence='not sent')
@@ -257,9 +282,7 @@ class Workspace(unittest.TestCase):
         self.call('end', runId=self.run)
         full = self.call('snapshot')
         self.assertEqual(full['counts']['failed_no_send'], 1)
-        self.assertEqual(full['searchQuota'], {
-            'listRemaining': 1, 'detailRemaining': 3, 'nextVisitAt': core.stamp(self.time.return_value + 60)
-        })
+        self.assertEqual(full['pagePace']['nextVisitAt'], '2027-01-15T08:00:01.500Z')
         compact = self.call('snapshot', compact=True)
         self.assertTrue(compact['compact'])
         self.assertNotIn('events', compact)
@@ -278,7 +301,7 @@ class Workspace(unittest.TestCase):
         self.call('guard', runId=self.run, attemptId=greeting, target=self.target, text='Synthetic greeting')
         self.call('finish', runId=self.run, attemptId=greeting, status='sent',
                   evidence='Synthetic greeting delivered', actualText='Platform greeting')
-        self.time.return_value += 20
+        self.time.return_value += 60
         digest = self.call('snapshot')['resume']['sha256']
         application = self.prepare('resume', text=digest)
         self.call('guard', runId=self.run, attemptId=application, target=self.target, text=digest)
@@ -342,6 +365,7 @@ class Workspace(unittest.TestCase):
             attempt = self.prepare(target=target, text='Hello')
             self.call('guard', runId=self.run, attemptId=attempt, target=target, text='Hello')
             self.call('finish', runId=self.run, attemptId=attempt, status='sent', evidence='visible bubble')
+            self.time.return_value += 60
         self.assertProblem('RUN_LIMIT', 'prepare', runId=self.run, target=self.target, kind='greet', text='again')
 
     def test_explicit_lower_bound_on_send_volume_is_not_required_for_read_only(self):
@@ -349,80 +373,169 @@ class Workspace(unittest.TestCase):
         self.call('end', runId=self.run)
         self.assertEqual(self.call('snapshot')['attempts'], [])
 
-    def test_search_visits_share_spacing_and_caps_across_runs(self):
+    def test_spaced_page_loads_can_exceed_all_former_search_caps_in_one_stage(self):
         self.begin(noSend=True)
-        first = self.call('reserve_visit', runId=self.run, kind='list')['result']
-        self.assertEqual(first, {'nextVisitAt': core.stamp(self.time.return_value + 60), 'remaining': 1})
-        self.screen(result='pending')
+        for i in range(12):
+            self.visit()
+            self.time.return_value += 1.5
+            self.visit('detail', target=dict(self.target, threadKey=f'job-{i}'))
+            self.time.return_value += 1.5
+        self.assertEqual(self.call('snapshot')['searchProgress']['visits'], {
+            'list': {'attempted': 12, 'loaded': 12}, 'detail': {'attempted': 12, 'loaded': 12},
+        })
+
+    def test_burst_of_fifty_mixed_actions_within_one_second_has_no_permits(self):
+        self.time.return_value = 0
+        self.begin(noSend=True)
+        self.visit()
+        start = self.time.return_value
+        for i in range(50):
+            self.time.return_value = start + i / 50
+            kind = ('list', 'detail', 'browse')[i % 3]
+            self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind=kind, target=self.target)
+        self.assertEqual(len(self.call('snapshot')['searchVisits']), 1)
+        self.time.return_value = start + 1.499
+        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
+        self.time.return_value = start + 1.5
+        self.visit('detail', target=self.target)
+
+    def test_reopening_stage_and_restarting_process_preserve_fractional_pace(self):
+        self.begin(noSend=True)
+        self.visit()
         self.call('end', runId=self.run)
         self.begin(skill='followup', noSend=True)
         self.assertProblem('OUT_OF_SCOPE', 'reserve_visit', runId=self.run, kind='list')
-        self.call('end', runId=self.run)
-        self.begin()
-        self.time.return_value += 59
-        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
-        self.time.return_value += 1
-        self.assertEqual(self.call('reserve_visit', runId=self.run, kind='list')['result']['remaining'], 0)
-        self.time.return_value += 60
-        self.assertProblem('VISIT_LIMIT', 'reserve_visit', runId=self.run, kind='list')
-        self.assertEqual(len(self.call('snapshot')['searchVisits']), 2)
-        self.time.return_value += 3480  # The first stage's visit leaves the rolling hour.
-        self.call('reserve_visit', runId=self.run, kind='list')
-        self.time.return_value += 3600
-        self.assertProblem('VISIT_LIMIT', 'reserve_visit', runId=self.run, kind='list')
-        self.call('end', runId=self.run)
-        self.begin(noSend=True)
-        self.assertEqual(self.call('reserve_visit', runId=self.run, kind='list')['result']['remaining'], 1)
+        request = json.dumps(dict(op='reserve_visit', runId=self.run, kind='browse'))
+        program = """import sys
+from scripts import job_mate
 
-    def test_details_require_scoped_unique_jobs_and_charge_before_page_load(self):
-        targets = [dict(self.target, threadKey=str(i)) for i in range(4)]
+clock = float(sys.argv.pop())
+job_mate.now = lambda: clock
+sys.exit(job_mate.main())
+"""
+        cmd = [sys.executable, '-c', program, '--workspace', str(self.root)]
+
+        def reserve(elapsed):
+            result = subprocess.run(cmd + [str(self.time.return_value + elapsed)], cwd=ROOT,
+                                    input=request, text=True, capture_output=True)
+            return json.loads(result.stdout)
+
+        self.assertEqual(reserve(1.499)['error']['code'], 'VISIT_TOO_SOON')
+        self.assertTrue(reserve(1.5)['ok'])
+        self.assertEqual(reserve(4)['error']['code'], 'PAGE_IN_PROGRESS')
+
+    def test_page_must_settle_before_next_transition_even_after_a_long_load(self):
+        self.begin()
+        pending = self.call('reserve_visit', runId=self.run, kind='list')['result']
+        self.time.return_value += 120
+        self.assertProblem('PAGE_IN_PROGRESS', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
+        self.screen()
+        attempt = self.prepare()
+        outward = dict(runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
+        self.assertProblem('PAGE_IN_PROGRESS', 'guard', **outward)
+        self.assertProblem('PAGE_ACTION_MISMATCH', 'finish_page', runId=self.run, pageActionId='wrong',
+                           status='loaded', evidence='Synthetic page loaded')
+        self.call('finish_page', runId=self.run, pageActionId=pending['id'], status='loaded',
+                  evidence='Synthetic listings rendered')
+        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='browse')
+        self.time.return_value += 59
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **outward)
+        self.time.return_value += 1
+        self.call('guard', **outward)
+        self.time.return_value += 60
+        self.assertProblem('PAGE_IN_PROGRESS', 'reserve_visit', runId=self.run, kind='list')
+        self.call('finish', runId=self.run, attemptId=attempt, status='sent', evidence='Visible bubble')
+        self.call('end', runId=self.run)
+        self.begin(skill='followup', actions=['reply'])
+        self.call('record', runId=self.run, target=self.target, kind='inbound', text='New question')
+        reply = self.prepare(kind='reply', text='Answer')
+        reply_guard = dict(runId=self.run, attemptId=reply, target=self.target, text='Answer')
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **reply_guard)
+        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='browse')
+        self.time.return_value += 1.5
+        self.visit('browse')
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **reply_guard)
+        self.time.return_value += 59
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **reply_guard)
+        self.time.return_value += 1
+        self.call('guard', **reply_guard)
+
+    def test_report_and_checkpoint_distinguish_charged_attempts_actual_results_and_pending(self):
+        self.begin(noSend=True)
+        self.visit(checkpoint={'location': 'Shanghai', 'query': 'UI engineer', 'position': 'page 2'})
+        self.screen(result='pending')
+        self.screen(dict(self.target, title='Same listing under another search term'), result='pending')
+        self.screen(dict(self.target, threadKey='other'))
+        self.time.return_value += 60
+        self.visit(outcome='failed', checkpoint={'location': 'Shanghai', 'query': 'UI engineer', 'position': 'page 3'})
+        report = self.call('end', runId=self.run, stopReason='pace')['result']['searchProgress']
+        self.assertEqual(report['visits']['list'], {'attempted': 2, 'loaded': 1})
+        self.assertEqual((report['candidates'], report['qualified'], report['sent']), (2, 1, 0))
+        self.assertEqual(report['pending'][0]['threadKey'], self.target['threadKey'])
+        self.assertEqual(report['stopReason'], 'pace')
+        self.begin(noSend=True)
+        saved = self.call('snapshot', compact=True)['lastSearch']
+        self.assertEqual(saved['checkpoint']['position'], 'page 2')
+        self.assertEqual(saved, report)
+
+    def test_reconciliation_updates_report_with_actual_delivery(self):
+        self.begin()
+        self.screen()
+        attempt = self.prepare()
+        self.call('guard', runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
+        self.call('finish', runId=self.run, attemptId=attempt, status='uncertain', evidence='Browser disconnected')
+        ended = self.call('end', runId=self.run, stopReason='interrupted')['result']
+        self.assertEqual(ended['searchProgress']['sent'], 0)
+        self.call('reconcile', attemptId=attempt, status='sent', evidence='Original bubble visible after reconnect')
+        self.assertEqual(self.call('snapshot')['lastSearch']['sent'], 1)
+
+    def test_details_require_scoped_jobs_and_allow_a_needed_revisit_after_failure(self):
+        targets = [dict(self.target, threadKey=str(i)) for i in range(2)]
         self.begin(noSend=True, targets=[t['threadKey'] for t in targets])
         self.assertProblem('OUT_OF_SCOPE', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
         self.assertProblem('ACCOUNT_MISMATCH', 'reserve_visit', runId=self.run, kind='detail',
                            target=dict(targets[0], account='other'))
-        for i, target in enumerate(targets[:3]):
-            self.time.return_value += 60
-            visit = self.call('reserve_visit', runId=self.run, kind='detail', target=target)
-            self.assertEqual(visit['result']['remaining'], 2 - i)
-        # No successful page result is needed to charge an attempt, even after restart.
+        self.visit('detail', target=targets[0], outcome='failed')
         self.call('end', runId=self.run)
         self.begin(noSend=True)
-        self.time.return_value += 60
-        self.assertProblem('DETAIL_ALREADY_VISITED', 'reserve_visit', runId=self.run, kind='detail',
-                           target=dict(targets[0], title='Same listing under another keyword'))
-        self.assertProblem('VISIT_LIMIT', 'reserve_visit', runId=self.run, kind='detail', target=targets[3])
-        self.assertEqual(len(self.call('snapshot')['searchVisits']), 3)
-        self.assertEqual(self.call('snapshot')['attempts'], [])
+        self.time.return_value += 1.5
+        self.visit('detail', target=dict(targets[0], title='Same listing under another keyword'))
+        saved = self.call('snapshot')
+        self.assertEqual([v['threadKey'] for v in saved['searchVisits']], ['0', '0'])
+        self.assertEqual([v['status'] for v in saved['searchVisits']], ['failed', 'loaded'])
+        self.assertEqual(saved['attempts'], [])
 
     def test_parallel_visit_reservations_allow_only_one_page_load(self):
         self.begin(noSend=True)
         cmd = [sys.executable, str(ROOT / 'scripts/job_mate.py'), '--workspace', str(self.root)]
-        request = json.dumps(dict(op='reserve_visit', runId=self.run, kind='list'))
 
-        def reserve():
+        def reserve(kind):
+            request = json.dumps(dict(op='reserve_visit', runId=self.run, kind=kind, target=self.target))
             return json.loads(subprocess.run(cmd, input=request, text=True, capture_output=True).stdout)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            reservations = [pool.submit(reserve) for _ in range(2)]
+            reservations = [pool.submit(reserve, kind) for kind in ('list', 'detail')]
             results = [future.result() for future in reservations]
         self.assertEqual(sum(r['ok'] for r in results), 1)
-        self.assertEqual([r['error']['code'] for r in results if not r['ok']], ['VISIT_TOO_SOON'])
+        self.assertEqual([r['error']['code'] for r in results if not r['ok']], ['PAGE_IN_PROGRESS'])
         self.assertEqual(len(self.call('snapshot')['searchVisits']), 1)
 
     def test_platform_hold_blocks_browsing_and_sending_but_preserves_progress(self):
         self.begin()
-        self.call('reserve_visit', runId=self.run, kind='detail', target=self.target)
+        self.visit('detail', target=self.target)
+        self.time.return_value += 60
         self.screen()
         attempt = self.prepare()
         self.call('guard', runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
         # The synthetic platform interrupts the page after the greeting entry was clicked.
-        deadline = '2027-01-15T16:01:00+08:00'
-        self.assertEqual(core.stamp(self.time.return_value + 60), '2027-01-15T08:01:00Z')
+        self.assertEqual(core.stamp(self.time.return_value), '2027-01-15T08:01:00Z')
+        deadline = '2027-01-15T16:02:00+08:00'
         self.call('restrict_access', notice='Synthetic access restriction', resumeAt=deadline)
         self.call('pause', paused=False)
         self.assertProblem('PLATFORM_RESTRICTED', 'guard', runId=self.run, attemptId=attempt,
                            target=self.target, text='Synthetic greeting')
         self.assertProblem('PLATFORM_RESTRICTED', 'reserve_visit', runId=self.run, kind='list')
+        self.assertProblem('PLATFORM_RESTRICTED', 'check_access')
         self.call('end', runId=self.run)
         saved = self.call('snapshot')
         self.assertEqual(saved['attempts'][0]['status'], 'uncertain')
@@ -438,9 +551,45 @@ class Workspace(unittest.TestCase):
         self.assertProblem('INVALID_INPUT', 'resume_access', revision=saved['revision'])
         self.call('resume_access', revision=saved['revision'], recoveryEvidence='Synthetic user asks to continue after the deadline')
         self.begin()
-        self.assertProblem('DETAIL_ALREADY_VISITED', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
+        self.visit()
         self.assertProblem('UNRESOLVED_SEND', 'prepare', runId=self.run, target=self.target,
                            kind='greet', text='Do not resend')
+
+    def test_user_page_deadline_and_recovery_keep_shared_pacing(self):
+        self.begin(noSend=True, pageUntil=core.stamp(self.time.return_value + 90))
+        self.call('reserve_visit', runId=self.run, kind='list')
+        self.assertProblem('PAGE_IN_PROGRESS', 'end', runId=self.run)
+        self.call('recover_run', runId=self.run, evidence='Synthetic browser executor stopped')
+        last = self.call('snapshot')['lastSearch']
+        self.assertEqual(last['visits']['list'], {'attempted': 1, 'loaded': 0})
+        self.assertEqual(last['stopReason'], 'interrupted')
+        self.begin(noSend=True, pageUntil=core.stamp(self.time.return_value + 90))
+        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='list')
+        self.time.return_value += 90
+        self.assertProblem('PAGE_WINDOW_ENDED', 'reserve_visit', runId=self.run, kind='list')
+        self.assertProblem('PAGE_WINDOW_ENDED', 'check_access')
+        self.assertEqual(self.call('end', runId=self.run)['result']['searchProgress']['stopReason'], 'user_limit')
+
+    def test_legacy_visits_keep_pace_and_pending_record_on_reopen(self):
+        self.begin(noSend=True)
+        self.screen(result='pending')
+        self.call('end', runId=self.run)
+        with sqlite3.connect(str(self.root / 'job-mate.sqlite3')) as db:
+            raw, = db.execute('SELECT data FROM workspace').fetchone()
+            saved = json.loads(raw)
+            for key in ('pageAction', 'lastSearch', 'searchCheckpoint'):
+                saved.pop(key, None)
+            saved['searchVisits'] = [
+                {'runId': self.run, 'ts': self.time.return_value - 60, 'kind': 'list'},
+                {'runId': self.run, 'ts': self.time.return_value, 'kind': 'list'},
+            ]
+            db.execute('UPDATE workspace SET data=?', (json.dumps(saved),))
+        self.begin(noSend=True)
+        self.assertEqual(self.call('snapshot')['records'][0]['status'], 'pending')
+        self.assertProblem('VISIT_TOO_SOON', 'reserve_visit', runId=self.run, kind='detail', target=self.target)
+        self.time.return_value += 1.5
+        self.visit()
+        self.assertEqual(len(self.call('snapshot')['searchVisits']), 3)
 
     def test_restriction_before_first_run_or_without_reliable_recovery_time(self):
         for raw in (None, '2027-01-16T08:00:00', 'unreadable'):
@@ -450,6 +599,7 @@ class Workspace(unittest.TestCase):
         self.call('pause', paused=True)
         saved = self.call('snapshot')
         self.assertEqual(saved['accessRestriction']['notice'], 'Synthetic verification required')
+        self.assertProblem('PLATFORM_RESTRICTED', 'check_access')
         self.assertProblem('INVALID_INPUT', 'resume_access', revision=saved['revision'])
         self.call('resume_access', revision=saved['revision'], recoveryEvidence='Synthetic user confirmed access restored')
         self.assertTrue(self.call('snapshot')['paused'])
@@ -485,6 +635,7 @@ class Workspace(unittest.TestCase):
             attempt = self.prepare('reply', target=target, text='Reply')
             self.call('guard', runId=self.run, attemptId=attempt, target=target, text='Reply')
             self.call('finish', runId=self.run, attemptId=attempt, status='sent', evidence='visible bubble')
+            self.time.return_value += 60
 
     def test_commitment_requires_exact_approved_text(self):
         self.begin(skill='followup', actions=['reply'])
@@ -507,12 +658,17 @@ class Workspace(unittest.TestCase):
     def test_empty_conversation_continues_same_attempt_with_fresh_guard(self):
         self.begin(maxActions=1); self.screen(); attempt = self.prepare()
         # Substitute for an entry click that creates a conversation without sending.
-        self.call('guard', runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
-        self.call('record', runId=self.run, kind='observe', target=self.target, observed='info',
-                  note='Synthetic page: history loaded, editable empty composer, repeated checks show no sent message')
+        args = dict(runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
+        entry = self.call('guard', **args, entry=True)['result']
+        self.time.return_value += 60
+        self.assertProblem('PAGE_IN_PROGRESS', 'guard', **args)
+        self.call('finish_page', runId=self.run, pageActionId=entry['id'], status='no_send',
+                  evidence='Synthetic page: stable history and empty composer, no sent message')
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **args)
         self.call('pause', paused=True)
         self.assertProblem('PAUSED', 'guard', runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
         self.call('pause', paused=False)
+        self.time.return_value += 60
         self.call('guard', runId=self.run, attemptId=attempt, target=self.target, text='Synthetic greeting')
         self.call('finish', runId=self.run, attemptId=attempt, status='sent', evidence='Synthetic manual message delivered')
         self.call('end', runId=self.run)

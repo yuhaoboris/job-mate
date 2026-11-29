@@ -21,9 +21,13 @@ RESULTS = {'sent', 'failed_no_send', 'uncertain'}
 OBSERVATIONS = {'interview_invited', 'interview_decided', 'rejected', 'job_closed', 'declined', 'silent', 'replied', 'info'}
 TERMINAL = {'rejected', 'job_closed', 'declined'}
 MAX_RESUME = 5 * 1024 * 1024
-SEARCH_VISIT_LIMITS = {'list': 2, 'detail': 3}
-SEARCH_WINDOW_SECONDS = 3600
-SEARCH_INTERVAL_SECONDS = 60
+BROWSE_INTERVAL_SECONDS = 1.5
+OUTBOUND_INTERVAL_SECONDS = 60
+VISIT_HISTORY_SECONDS = 86400
+SEARCH_VISIT_KINDS = ('list', 'detail')
+SCREEN_RESULTS = ('related', 'pending', 'qualified', 'excluded')
+DEFAULT_ACTIVITY = {'在线', '刚刚活跃', '今日活跃', '本周活跃'}
+STOP_REASONS = {'candidates_sufficient', 'candidates_exhausted', 'pace', 'platform', 'user_limit', 'interrupted'}
 
 
 class Problem(Exception):
@@ -224,22 +228,52 @@ def expected(state, req):
     require(type(req.get('revision')) is int and req['revision'] == state['revision'], 'STALE_REVISION', '资料已变化，请重读并核对，不要盲目重试')
 
 
-def active_visits(state, current=None, run_id=None):
-    current = now() if current is None else current
+def recent_visits(state, current):
+    run = state.get('run') or {}
     return [v for v in state.get('searchVisits', [])
-            if (run_id and v['runId'] == run_id) or v['ts'] > current - SEARCH_WINDOW_SECONDS]
+            if v['runId'] == run.get('id') or v['ts'] > current - VISIT_HISTORY_SECONDS]
 
 
-def search_quota(visits, current):
-    next_at = None
-    if visits:
-        earliest = visits[-1]['ts'] + SEARCH_INTERVAL_SECONDS
-        if earliest > current:
-            next_at = stamp(math.ceil(earliest))
+def last_page_time(state):
+    page = state.get('pageAction')
+    if page:
+        return max(page['ts'], page.get('finishedTs', page['ts']))
+    # Earlier workspaces store reservations and outgoing attempts without page-action IDs.
+    times = [v.get('finishedTs', v['ts']) for v in state.get('searchVisits', [])]
+    times.extend(a.get('finishedTs', a['ts']) for a in state['attempts'] if a.get('guarded'))
+    return max(times, default=None)
+
+
+def page_time_label(timestamp):
+    seconds, millis = divmod(math.ceil(timestamp * 1000), 1000)
+    return f'{stamp(seconds)[:-1]}.{millis:03d}Z'
+
+
+def page_schedule(state, current):
+    last = last_page_time(state)
+    pending = pending_page(state)
+    return {key: page_time_label(last + interval) if last is not None and not pending and last + interval > current else None
+            for key, interval in (('nextVisitAt', BROWSE_INTERVAL_SECONDS),
+                                  ('nextOutboundAt', OUTBOUND_INTERVAL_SECONDS))}
+
+
+def search_progress(state, run):
+    run_id = run['id']
+    visits = [v for v in state.get('searchVisits', []) if v['runId'] == run_id]
+    screens = {e['threadKey']: e for e in state['events']
+               if e['kind'] == 'screen' and e.get('runId') == run_id}
     return {
-        'listRemaining': max(0, SEARCH_VISIT_LIMITS['list'] - sum(v['kind'] == 'list' for v in visits)),
-        'detailRemaining': max(0, SEARCH_VISIT_LIMITS['detail'] - sum(v['kind'] == 'detail' for v in visits)),
-        'nextVisitAt': next_at,
+        'runId': run_id,
+        'visits': {kind: {'attempted': sum(v['kind'] == kind for v in visits),
+                          'loaded': sum(v['kind'] == kind and v.get('status') == 'loaded' for v in visits)}
+                   for kind in SEARCH_VISIT_KINDS},
+        'candidates': len(screens),
+        'qualified': sum(e['result'] == 'qualified' for e in screens.values()),
+        'pending': [{k: e[k] for k in ('threadKey', 'company', 'title', 'reasons')}
+                    for e in screens.values() if e['result'] == 'pending'],
+        'sent': sum(a['runId'] == run_id and a['kind'] == 'greet' and a['status'] == 'sent'
+                    for a in state['attempts']),
+        'checkpoint': state.get('searchCheckpoint'),
     }
 
 
@@ -281,14 +315,16 @@ def summary(state, root, compact=False):
         if a['status'] in ('prepared', 'uncertain') and key in rows:
             rows[key]['status'] = 'uncertain'
     records = sorted(rows.values(), key=lambda r: r['history'][-1].get('ts', 0), reverse=True)
-    counts = {k: sum(r['status'] == k for r in records) for k in ('qualified', 'pending', 'excluded', 'waiting', 'replied', 'interview', 'closed', 'failed_no_send', 'uncertain')}
+    statuses = SCREEN_RESULTS + ('waiting', 'replied', 'interview', 'closed', 'failed_no_send', 'uncertain')
+    counts = {k: sum(r['status'] == k for r in records) for k in statuses}
     current = now()
-    run_id = state['run']['id'] if state.get('run') else None
-    visits = active_visits(state, current, run_id)
-    quota = search_quota(visits, current)
+    run = state.get('run')
+    visits = recent_visits(state, current)
     result = {**state, 'workspace': str(root), 'configured': search_configured(state), 'records': records,
               'accessRestriction': state.get('accessRestriction'), 'searchVisits': state.get('searchVisits', []),
-              'searchQuota': quota,
+              'pageAction': state.get('pageAction'), 'lastSearch': state.get('lastSearch'),
+              'pagePace': page_schedule(state, current),
+              'searchProgress': search_progress(state, run) if run and run['skill'] == 'apply' else None,
               'counts': {**counts, 'total': len(records), 'decisions': sum(d['status'] == 'open' for d in state['decisions'])}}
     if not compact:
         return result
@@ -319,6 +355,45 @@ def check_access(state):
     require(not state['paused'], 'PAUSED', '已暂停，停止页面操作')
 
 
+def page_window_ended(run, current):
+    deadline = run.get('pageUntil')
+    return deadline is not None and current >= datetime.fromisoformat(deadline).timestamp()
+
+
+def check_page_window(run, current):
+    require(not page_window_ended(run, current), 'PAGE_WINDOW_ENDED', '已到本人指定的页面操作截止时间')
+
+
+def pending_page(state):
+    page = state.get('pageAction')
+    return page if page and page['status'] == 'pending' else None
+
+
+def page_pace(state, run, current, interval, error):
+    check_page_window(run, current)
+    require(not pending_page(state), 'PAGE_IN_PROGRESS', '请先核对并登记上一次页面操作的结果')
+    last = last_page_time(state)
+    if last is not None and current < last + interval:
+        raise Problem(error, '请先处理已有资料，下次最早操作时间 ' + page_time_label(last + interval))
+
+
+def start_page(state, run, kind, current, **details):
+    page = {'id': uid('page'), 'runId': run['id'], 'kind': kind, 'ts': current, 'status': 'pending', **details}
+    state['pageAction'] = page
+    return page
+
+
+def settle_page(state, page, status, evidence):
+    outcome = {'status': status, 'finishedTs': now(), 'evidence': evidence}
+    page.update(outcome)
+    if page['kind'] in SEARCH_VISIT_KINDS:
+        visit = next(v for v in state['searchVisits'] if v.get('id') == page['id'])
+        visit.update(outcome)
+        if page.get('checkpoint'):
+            visit['checkpoint'] = page['checkpoint']
+            state['searchCheckpoint'] = page['checkpoint']
+
+
 def restrict_access(state, req):
     notice = text(req.get('notice'), '平台限制原文', limit=2000)
     # Keep the hold even if the displayed time cannot be interpreted.
@@ -343,25 +418,86 @@ def restrict_access(state, req):
 
 def reserve_visit(state, run, req):
     check_access(state)
-    require(run['skill'] == 'apply', 'OUT_OF_SCOPE', '仅搜索阶段登记列表或职位详情访问')
     kind = req.get('kind')
-    require(isinstance(kind, str) and kind in SEARCH_VISIT_LIMITS, 'INVALID_INPUT', '访问类型需要 list 或 detail')
+    require(kind in SEARCH_VISIT_KINDS + ('browse',), 'INVALID_INPUT', '访问类型需要 list、detail 或 browse')
+    require(kind == 'browse' or run['skill'] == 'apply', 'OUT_OF_SCOPE', '仅搜索阶段登记列表或职位详情访问')
     current = now()
-    # A new stage cannot reset recent traffic, and a long stage keeps its own cap.
-    visits = active_visits(state, current, run['id'])
-    visit = {'runId': run['id'], 'ts': current, 'kind': kind}
+    page_pace(state, run, current, BROWSE_INTERVAL_SECONDS, 'VISIT_TOO_SOON')
+    if kind == 'browse':
+        return start_page(state, run, kind, current)
+    details = {}
     if kind == 'detail':
-        key = scoped_target(run, req)['threadKey']
-        require(not any(v.get('threadKey') == key for v in visits), 'DETAIL_ALREADY_VISITED', '已登记过该职位详情访问，请复用筛选记录')
-        visit['threadKey'] = key
-    used = sum(v['kind'] == kind for v in visits)
-    require(used < SEARCH_VISIT_LIMITS[kind], 'VISIT_LIMIT', '该类页面已到访问上限，请用已有资料收尾')
-    if visits:
-        earliest = visits[-1]['ts'] + SEARCH_INTERVAL_SECONDS
-        require(current >= earliest, 'VISIT_TOO_SOON', '请先处理已有资料，下次最早访问时间 ' + stamp(math.ceil(earliest)))
-    state['searchVisits'] = visits + [visit]
-    return {'remaining': SEARCH_VISIT_LIMITS[kind] - used - 1,
-            'nextVisitAt': stamp(math.ceil(current + SEARCH_INTERVAL_SECONDS))}
+        details['threadKey'] = scoped_target(run, req)['threadKey']
+    visit = start_page(state, run, kind, current, **details)
+    state['searchVisits'] = recent_visits(state, current) + [dict(visit)]
+    return visit
+
+
+def finish_page(state, req):
+    page = pending_page(state)
+    require(page and page['id'] == req.get('pageActionId') and page['runId'] == req['runId'],
+            'PAGE_ACTION_MISMATCH', '找不到本阶段未核对的页面操作')
+    status = req.get('status')
+    allowed = {'entry': ('no_send',), 'send': ()}.get(page['kind'], ('loaded', 'failed'))
+    require(status in allowed, 'INVALID_INPUT', '页面结果类型与操作不符，外发结果由 finish 登记')
+    evidence = text(req.get('evidence'), '页面已稳定的依据')
+    if 'checkpoint' in req:
+        checkpoint = req['checkpoint']
+        require(page['kind'] == 'list' and status == 'loaded' and isinstance(checkpoint, dict),
+                'INVALID_INPUT', '仅已加载的列表可保存搜索断点')
+        page['checkpoint'] = {k: text(checkpoint.get(k), k, limit=1000)
+                              for k in ('location', 'query', 'position')}
+    if status == 'no_send':
+        attempt = next(a for a in state['attempts'] if a['id'] == page['attemptId'])
+        attempt['guarded'] = False
+    settle_page(state, page, status, evidence)
+    return {**page, **page_schedule(state, page['finishedTs'])}
+
+
+def finish_run(state, run, req, recovering=False):
+    restricted = state.get('accessRestriction')
+    page = pending_page(state)
+    if page:
+        require(recovering or restricted, 'PAGE_IN_PROGRESS', '先核对页面操作，或确认执行器已停止后恢复任务')
+        evidence = restricted['notice'] if restricted else req['evidence']
+        settle_page(state, page, 'interrupted', evidence)
+    for attempt in state['attempts']:
+        if attempt['runId'] == run['id'] and attempt['status'] == 'prepared':
+            attempt['status'] = 'uncertain'
+            target = attempt['target']
+            event(state, attempt['kind'], target, status='uncertain', text=attempt['text'], attemptId=attempt['id'])
+            decision(state, target, '结果不明时不能重发，请核对该会话是否实际送达。', attempt['id'])
+    result = {'recovered': True} if recovering else {'ended': True}
+    if run['skill'] == 'apply':
+        reason = req.get('stopReason')
+        require(reason is None or (isinstance(reason, str) and reason in STOP_REASONS), 'INVALID_INPUT', '搜索停止原因无效')
+        if restricted:
+            reason = 'platform'
+        elif recovering:
+            reason = 'interrupted'
+        elif reason is None and page_window_ended(run, now()):
+            reason = 'user_limit'
+        progress = search_progress(state, run)
+        progress['stopReason'] = reason
+        progress['stopDetail'] = (restricted['notice'] if restricted else
+                                  text(req.get('stopDetail', ''), '停止详情', required=False, limit=2000))
+        state['lastSearch'] = progress
+        result['searchProgress'] = progress
+    state['run'] = None
+    return result
+
+
+def check_apply_target(state, run, kind, history):
+    screens = [e for e in history if e['kind'] == 'screen' and e.get('runId') == run['id']]
+    require(screens and screens[-1]['result'] == 'qualified', 'SCREEN_REQUIRED', '本轮需先确认职位合格并记录依据')
+    if kind == 'greet':
+        facts = screens[-1].get('facts', {})
+        activity, basis = facts.get('activity'), facts.get('activityBasis')
+        has_basis = isinstance(basis, str) and bool(basis.strip())
+        require(facts.get('source') in ('list', 'detail') and isinstance(activity, str) and activity.strip()
+                and (activity.strip() in DEFAULT_ACTIVITY or has_basis),
+                'ACTIVITY_REQUIRED', '请记录页面活跃标签和适用的判断依据')
+        require(not any(contacted(state, e) for e in history), 'ALREADY_CONTACTED', '该岗位会话已有联系记录，请继续既有会话')
 
 
 def guard(state, run, attempt=None):
@@ -441,6 +577,15 @@ def dispatch(state, req, root):
         run = {'id': uid('run'), 'skill': skill, 'account': account, 'startedTs': now(), 'at': stamp(),
                'actions': [] if no_send else actions, 'noSend': no_send, 'maxActions': maximum,
                'targets': targets, 'authorizationEvidence': reason, 'accountEvidence': req['accountEvidence']}
+        if 'pageUntil' in req:
+            raw = text(req['pageUntil'], '页面操作截止时间', limit=100)
+            try:
+                deadline = datetime.fromisoformat(raw[:-1] + '+00:00' if raw.endswith('Z') else raw)
+                require(deadline.tzinfo is not None, 'INVALID_INPUT', '页面操作截止时间需要时区')
+                run['pageUntil'] = deadline.astimezone(timezone.utc).isoformat()
+            except (ValueError, OverflowError):
+                raise Problem('INVALID_INPUT', '页面操作截止时间需要带时区的 ISO 8601')
+            check_page_window(run, now())
         state['account'] = account
         state['run'] = run
         return run
@@ -463,14 +608,7 @@ def dispatch(state, req, root):
         return {'resumed': True}
     if op == 'recover_run':
         text(req.get('evidence'), '已确认执行器停止的依据', limit=10000)
-        run = active(state, req)
-        for a in state['attempts']:
-            if a['runId'] == run['id'] and a['status'] == 'prepared':
-                a['status'] = 'uncertain'
-                event(state, a['kind'], a['target'], status='uncertain', text=a['text'], attemptId=a['id'])
-                decision(state, a['target'], '请核对这次发送是否实际送达；结果不明时不能重发。', a['id'])
-        state['run'] = None
-        return {'recovered': True}
+        return finish_run(state, active(state, req), req, recovering=True)
     if op == 'answer':
         expected(state, req)
         d = next((d for d in state['decisions'] if d['id'] == req.get('decisionId')), None)
@@ -494,6 +632,9 @@ def dispatch(state, req, root):
         require(a['kind'] != 'resume' or actual == a['text'], 'RESUME_MISMATCH', '简历内容不能替换')
         a['actualText'] = actual
         event(state, a['kind'], a['target'], status=status, text=actual, plannedText=a['text'], evidence=evidence, attemptId=a['id'])
+        last_search = state.get('lastSearch')
+        if status == 'sent' and a['kind'] == 'greet' and last_search and a['runId'] == last_search['runId']:
+            last_search['sent'] += 1
         if status == 'sent' and a['decisionId']:
             next(d for d in state['decisions'] if d['id'] == a['decisionId'])['status'] = 'resolved'
         for d in state['decisions']:
@@ -503,14 +644,10 @@ def dispatch(state, req, root):
     run = active(state, req)
     if op == 'reserve_visit':
         return reserve_visit(state, run, req)
+    if op == 'finish_page':
+        return finish_page(state, req)
     if op == 'end':
-        for a in state['attempts']:
-            if a['runId'] == run['id'] and a['status'] == 'prepared':
-                a['status'] = 'uncertain'
-                event(state, a['kind'], a['target'], status='uncertain', text=a['text'], attemptId=a['id'])
-                decision(state, a['target'], '任务结束时仍有未核对发送，请先核对真实会话。', a['id'])
-        state['run'] = None
-        return {'ended': True}
+        return finish_run(state, run, req)
     if op in ('record', 'import_history'):
         target = scoped_target(run, req)
         if op == 'import_history':
@@ -526,7 +663,7 @@ def dispatch(state, req, root):
                 return previous
             fields['messageKey'] = key
         if kind == 'screen':
-            require(req.get('result') in ('qualified', 'pending', 'excluded'), 'INVALID_EVENT', '筛选结论无效，可选: qualified, pending, excluded')
+            require(req.get('result') in SCREEN_RESULTS, 'INVALID_EVENT', '筛选结论无效，可选: ' + ', '.join(SCREEN_RESULTS))
             fields.update(result=req['result'], reasons=strings(req.get('reasons'), '筛选依据', True), facts=req.get('facts', {}))
             require(isinstance(fields['facts'], dict), 'INVALID_EVENT', '职位事实需要对象')
         if kind == 'observe':
@@ -541,6 +678,7 @@ def dispatch(state, req, root):
         return decision(state, target, text(req.get('question'), '待决定问题'), req.get('key'), update=True)
     if op == 'prepare':
         guard(state, run)
+        check_page_window(run, now())
         target = scoped_target(run, req)
         kind = req.get('kind')
         require(kind in run['actions'], 'NOT_AUTHORIZED', '本轮未授权此动作')
@@ -557,11 +695,7 @@ def dispatch(state, req, root):
             max_chars = integer(req['maxChars'], 1, 10000, '招呼字数上限')
             require(len(content) <= max_chars, 'GREETING_TOO_LONG', '招呼超过字数上限，请精简草稿或核对本人指定的上限')
         if run['skill'] == 'apply':
-            screens = [e for e in history if e['kind'] == 'screen' and e.get('runId') == run['id']]
-            require(screens and screens[-1]['result'] == 'qualified', 'SCREEN_REQUIRED', '本轮需先确认职位合格并记录依据')
-            if kind == 'greet':
-                require(not any(contacted(state, e) for e in history),
-                        'ALREADY_CONTACTED', '该岗位会话已有联系记录，请继续既有会话')
+            check_apply_target(state, run, kind, history)
         else:
             require(any(contacted(state, e) for e in history), 'HISTORY_REQUIRED', '先读取并记录既有会话')
         if kind == 'nudge':
@@ -602,16 +736,29 @@ def dispatch(state, req, root):
             require(identity(req.get('target'), run['account']) == a['target'], 'TARGET_CHANGED', '当前页面目标改变')
             require(req.get('text') == a['text'], 'CONTENT_CHANGED', '最终内容改变，不能发送')
             result = guard(state, run, a)
+            history = [e for e in state['events'] if same(e, a['target'])]
+            require(not any(e['kind'] == 'observe' and e.get('observed') in TERMINAL for e in history),
+                    'THREAD_CLOSED', '会话已结束或被拒绝')
+            if run['skill'] == 'apply':
+                check_apply_target(state, run, a['kind'], history)
             if a['kind'] == 'nudge':
-                check_nudge([e for e in state['events'] if same(e, a['target'])])
+                check_nudge(history)
+            entry = boolean(req.get('entry', False), 'entry')
+            require(not entry or a['kind'] == 'greet', 'OUT_OF_SCOPE', '仅新招呼可登记首次沟通入口')
+            current = now()
+            page_pace(state, run, current, OUTBOUND_INTERVAL_SECONDS, 'OUTBOUND_TOO_SOON')
+            page = start_page(state, run, 'entry' if entry else 'send', current, attemptId=a['id'])
             a['guarded'] = True
-            return result
+            return {**result, 'id': page['id']}
         require(a['status'] == 'prepared', 'ATTEMPT_CLOSED', '已记录结果，不能重复完成')
         require(req.get('status') in RESULTS, 'INVALID_INPUT', '发送结果无效')
         require(req['status'] != 'sent' or a['guarded'], 'GUARD_REQUIRED', '没有发送前核对，不能记录送达')
         evidence = text(req.get('evidence'), '页面结果依据')
         actual = text(req.get('actualText', a['text']), '实际发送文字')
         require(a['kind'] != 'resume' or actual == a['text'], 'RESUME_MISMATCH', '简历内容不能替换')
+        page = pending_page(state)
+        if page and page.get('attemptId') == a['id']:
+            settle_page(state, page, req['status'], evidence)
         a.update(status=req['status'], evidence=evidence, actualText=actual, finishedTs=now())
         event(state, a['kind'], a['target'], status=a['status'], text=actual, plannedText=a['text'], evidence=evidence, attemptId=a['id'])
         if a['status'] == 'uncertain':
@@ -622,9 +769,19 @@ def dispatch(state, req, root):
     raise Problem('UNKNOWN_OP', '未知操作')
 
 
-OPS = {'snapshot', 'stage_resume', 'configure', 'begin', 'pause', 'restrict_access', 'resume_access',
-       'recover_run', 'answer', 'reconcile', 'end', 'reserve_visit', 'record', 'import_history',
+READ_OPS = {'snapshot', 'check_access'}
+OPS = READ_OPS | {'stage_resume', 'configure', 'begin', 'pause', 'restrict_access', 'resume_access',
+       'recover_run', 'answer', 'reconcile', 'end', 'reserve_visit', 'finish_page', 'record', 'import_history',
        'decide', 'prepare', 'guard', 'finish'}
+
+
+def read_workspace(state, req, root):
+    if req['op'] == 'snapshot':
+        return summary(state, root, compact=boolean(req.get('compact', False), 'compact'))
+    check_access(state)
+    if state['run']:
+        check_page_window(state['run'], now())
+    return {'result': {'allowed': True}, 'revision': state['revision']}
 
 
 def execute(root, req):
@@ -633,16 +790,17 @@ def execute(root, req):
     require(root != Path(root.anchor) and root.resolve() != Path.home().resolve(), 'UNSAFE_PATH', '不能在系统根目录或用户主目录根部创建工作区')
     dbfile = root / 'job-mate.sqlite3'
     require(not root.is_symlink() and not dbfile.is_symlink(), 'UNSAFE_PATH', '工作区或数据库不能是符号链接')
+    read_only = req['op'] in READ_OPS
     can_initialize = req['op'] in ('stage_resume', 'configure', 'restrict_access') or (req['op'] == 'begin' and req.get('skill') == 'followup')
     if not dbfile.exists():
-        if req['op'] == 'snapshot':
-            return summary(fresh(), root, compact=boolean(req.get('compact', False), 'compact'))
+        if read_only:
+            return read_workspace(fresh(), req, root)
         require(can_initialize, 'ONBOARDING_REQUIRED', '搜索前先保存目标职位与城市')
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
     connection = sqlite3.connect(str(dbfile), timeout=5, isolation_level=None)
     try:
         connection.execute('PRAGMA busy_timeout=5000')
-        connection.execute('BEGIN IMMEDIATE' if req['op'] != 'snapshot' else 'BEGIN')
+        connection.execute('BEGIN' if read_only else 'BEGIN IMMEDIATE')
         exists = connection.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='workspace'").fetchone()
         if not exists:
             require(can_initialize, 'INVALID_WORKSPACE', '工作区结构不完整，请保留文件并恢复')
@@ -654,8 +812,8 @@ def execute(root, req):
             require(row, 'INVALID_WORKSPACE', '缺少工作区数据')
             state = json.loads(row[0])
         require(state.get('schemaVersion') == SCHEMA, 'VERSION_MISMATCH', '工作区格式不符；请检查路径，原文件保持不变')
-        if req['op'] == 'snapshot':
-            result = summary(state, root, compact=boolean(req.get('compact', False), 'compact'))
+        if read_only:
+            result = read_workspace(state, req, root)
         else:
             result = dispatch(state, req, root)
             if req['op'] != 'import_history' or result['imported'] or result['updated']:
@@ -664,7 +822,7 @@ def execute(root, req):
                 connection.execute('UPDATE workspace SET data=? WHERE id=1', (json.dumps(state, ensure_ascii=False, allow_nan=False),))
             result = {'result': result, 'revision': state['revision']}
         connection.commit()
-        if req['op'] != 'snapshot':
+        if not read_only:
             os.chmod(dbfile, 0o600)
         return result
     except Exception:
