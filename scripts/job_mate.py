@@ -14,6 +14,7 @@ import uuid
 
 VERSION = '3.0.0'
 SCHEMA = 2
+PLATFORMS = ('boss', 'zhaopin', '51job', 'liepin')
 ACTIONS = {'greet', 'reply', 'nudge', 'resume'}
 OUTBOUND = ACTIONS | {'outbound'}
 MESSAGES = OUTBOUND | {'inbound'}
@@ -101,15 +102,30 @@ def profile(value):
     return p
 
 
-def identity(value, account):
+def workspace_platform(state):
+    if 'platform' in state:
+        return state['platform']
+    if state['account'] is not None or state.get('accessRestriction'):
+        return 'boss'
+    return None
+
+
+def check_workspace_platform(state, platform):
+    require(platform in PLATFORMS, 'INVALID_PLATFORM', '支持的平台为 ' + '、'.join(PLATFORMS))
+    require(workspace_platform(state) in (None, platform), 'PLATFORM_MISMATCH',
+            '平台与工作区不同，请使用该平台的工作区')
+
+
+def identity(value, run):
     require(isinstance(value, dict), 'INVALID_TARGET', '需要页面目标')
-    require(value.get('account') == account, 'ACCOUNT_MISMATCH', '页面账号与本轮账号不符')
-    require(value.get('platform', 'boss') == 'boss', 'INVALID_TARGET', '当前只支持 BOSS')
-    return {k: text(value.get(k), k, limit=1000) for k in ('account', 'company', 'title', 'threadKey')} | {'platform': 'boss'}
+    require(value.get('account') == run['account'], 'ACCOUNT_MISMATCH', '页面账号与本轮账号不符')
+    platform = value.get('platform', 'boss')
+    require(platform == run.get('platform', 'boss'), 'INVALID_TARGET', '页面平台与本轮平台不符')
+    return {k: text(value.get(k), k, limit=1000) for k in ('account', 'company', 'title', 'threadKey')} | {'platform': platform}
 
 
 def scoped_target(run, req):
-    target = identity(req.get('target'), run['account'])
+    target = identity(req.get('target'), run)
     require(not run['targets'] or target['threadKey'] in run['targets'], 'OUT_OF_SCOPE', '目标不在本轮范围')
     return target
 
@@ -262,6 +278,7 @@ def search_progress(state, run):
     visits = [v for v in state.get('searchVisits', []) if v['runId'] == run_id]
     screens = {e['threadKey']: e for e in state['events']
                if e['kind'] == 'screen' and e.get('runId') == run_id}
+    sent = [a for a in state['attempts'] if a['runId'] == run_id and a['status'] == 'sent']
     return {
         'runId': run_id,
         'visits': {kind: {'attempted': sum(v['kind'] == kind for v in visits),
@@ -271,8 +288,8 @@ def search_progress(state, run):
         'qualified': sum(e['result'] == 'qualified' for e in screens.values()),
         'pending': [{k: e[k] for k in ('threadKey', 'company', 'title', 'reasons')}
                     for e in screens.values() if e['result'] == 'pending'],
-        'sent': sum(a['runId'] == run_id and a['kind'] == 'greet' and a['status'] == 'sent'
-                    for a in state['attempts']),
+        'sent': sum(a['kind'] == 'greet' for a in sent),
+        'resumeSent': sum(a['kind'] == 'resume' for a in sent),
         'checkpoint': state.get('searchCheckpoint'),
     }
 
@@ -311,7 +328,7 @@ def summary(state, root, compact=False):
         row.setdefault('status', 'pending')
     # An unresolved attempt always wins over a later observation or screen.
     for a in state['attempts']:
-        key = ('boss', a['target']['account'], a['target']['threadKey'])
+        key = tuple(a['target'][k] for k in ('platform', 'account', 'threadKey'))
         if a['status'] in ('prepared', 'uncertain') and key in rows:
             rows[key]['status'] = 'uncertain'
     records = sorted(rows.values(), key=lambda r: r['history'][-1].get('ts', 0), reverse=True)
@@ -320,7 +337,8 @@ def summary(state, root, compact=False):
     current = now()
     run = state.get('run')
     visits = recent_visits(state, current)
-    result = {**state, 'workspace': str(root), 'configured': search_configured(state), 'records': records,
+    result = {**state, 'workspace': str(root), 'platform': workspace_platform(state),
+              'configured': search_configured(state), 'records': records,
               'accessRestriction': state.get('accessRestriction'), 'searchVisits': state.get('searchVisits', []),
               'pageAction': state.get('pageAction'), 'lastSearch': state.get('lastSearch'),
               'pagePace': page_schedule(state, current),
@@ -427,7 +445,9 @@ def reserve_visit(state, run, req):
         return start_page(state, run, kind, current)
     details = {}
     if kind == 'detail':
-        details['threadKey'] = scoped_target(run, req)['threadKey']
+        needs_target = run.get('platform', 'boss') == 'boss' or bool(run['targets'])
+        if needs_target or 'target' in req:
+            details['threadKey'] = scoped_target(run, req)['threadKey']
     visit = start_page(state, run, kind, current, **details)
     state['searchVisits'] = recent_visits(state, current) + [dict(visit)]
     return visit
@@ -553,6 +573,8 @@ def dispatch(state, req, root):
         return {'configured': True}
     if op == 'begin':
         expected(state, req)
+        platform = req.get('platform', 'boss')
+        check_workspace_platform(state, platform)
         check_access(state)
         require(req.get('skill') == 'followup' or (search_configured(state) and not state.get('resumeNeedsReview')), 'ONBOARDING_REQUIRED', '搜索前保存目标职位与城市；新简历需要先更新事实')
         require(not state['run'], 'RUN_ACTIVE', '已有任务未收尾；不自动接管')
@@ -563,18 +585,21 @@ def dispatch(state, req, root):
         require(state['account'] in (None, account), 'ACCOUNT_MISMATCH', '账号与工作区不同，请使用另一个工作区')
         actions = strings(req.get('actions', []), '本轮发送范围')
         allowed_actions = {'greet', 'resume'} if skill == 'apply' else ACTIONS - {'greet'}
-        require(set(actions) <= allowed_actions, 'INVALID_INPUT', '动作超出当前技能')
         no_send = boolean(req.get('noSend', False), 'noSend')
+        if platform == '51job':
+            require(skill == 'apply' or no_send, 'OUT_OF_SCOPE', '前程无忧的跟进阶段只读核对投递进度')
+            allowed_actions = {'resume'} if skill == 'apply' else set()
+        require(set(actions) <= allowed_actions, 'INVALID_INPUT', '动作超出本轮平台和阶段')
         reason = text(req.get('authorizationEvidence', ''), '本人授权依据', required=False, limit=10000)
         if 'resume' in actions and not no_send:
-            require(reason or 'resume' in (state['profile'] or {}).get('authorization', []), 'NOT_AUTHORIZED', '发送附件需本人许可')
+            require(reason or 'resume' in (state['profile'] or {}).get('authorization', []), 'NOT_AUTHORIZED', '发送简历需本人许可')
         if skill == 'apply' and not no_send and 'resume' in actions:
             require(reason, 'NOT_AUTHORIZED', '主动投递需要本人本轮明确授权')
         maximum = req.get('maxActions')
         if maximum is not None:
             require(type(maximum) is int and maximum >= 0, 'INVALID_INPUT', '发送上限需要非负整数')
         targets = strings(req.get('targets', []), '指定会话范围')
-        run = {'id': uid('run'), 'skill': skill, 'account': account, 'startedTs': now(), 'at': stamp(),
+        run = {'id': uid('run'), 'skill': skill, 'platform': platform, 'account': account, 'startedTs': now(), 'at': stamp(),
                'actions': [] if no_send else actions, 'noSend': no_send, 'maxActions': maximum,
                'targets': targets, 'authorizationEvidence': reason, 'accountEvidence': req['accountEvidence']}
         if 'pageUntil' in req:
@@ -586,14 +611,18 @@ def dispatch(state, req, root):
             except (ValueError, OverflowError):
                 raise Problem('INVALID_INPUT', '页面操作截止时间需要带时区的 ISO 8601')
             check_page_window(run, now())
-        state['account'] = account
+        state.update(platform=platform, account=account)
         state['run'] = run
         return run
     if op == 'pause':
         state['paused'] = boolean(req.get('paused'), 'paused')
         return {'paused': state['paused']}
     if op == 'restrict_access':
-        return restrict_access(state, req)
+        platform = req.get('platform', workspace_platform(state) or 'boss')
+        check_workspace_platform(state, platform)
+        restriction = restrict_access(state, req)
+        state['platform'] = platform
+        return restriction
     if op == 'resume_access':
         expected(state, req)
         require(not state['run'], 'RUN_ACTIVE', '请先收尾受限时的任务')
@@ -633,8 +662,10 @@ def dispatch(state, req, root):
         a['actualText'] = actual
         event(state, a['kind'], a['target'], status=status, text=actual, plannedText=a['text'], evidence=evidence, attemptId=a['id'])
         last_search = state.get('lastSearch')
-        if status == 'sent' and a['kind'] == 'greet' and last_search and a['runId'] == last_search['runId']:
-            last_search['sent'] += 1
+        if status == 'sent' and last_search and a['runId'] == last_search['runId']:
+            key = {'greet': 'sent', 'resume': 'resumeSent'}.get(a['kind'])
+            if key:
+                last_search[key] = last_search.get(key, 0) + 1
         if status == 'sent' and a['decisionId']:
             next(d for d in state['decisions'] if d['id'] == a['decisionId'])['status'] = 'resolved'
         for d in state['decisions']:
@@ -701,12 +732,18 @@ def dispatch(state, req, root):
         if kind == 'nudge':
             check_nudge(history)
         if kind == 'resume':
-            require(state['resume'] and not state.get('resumeNeedsReview'), 'RESUME_REQUIRED', '需要核对当前简历')
+            resume_source = req.get('resumeSource', 'local')
+            if target['platform'] in ('51job', 'liepin'):
+                require(resume_source == 'platform', 'INVALID_RESUME_SOURCE', '该平台的简历发送须使用账号内简历')
+            require(resume_source == 'local' or (resume_source == 'platform' and target['platform'] != 'boss'),
+                    'INVALID_RESUME_SOURCE', '请使用该平台支持的简历来源')
+            if resume_source == 'local':
+                require(state['resume'] and not state.get('resumeNeedsReview'), 'RESUME_REQUIRED', '需要核对当前简历')
+                require(content == state['resume']['sha256'], 'RESUME_MISMATCH', '简历内容需绑定已确认原件的 SHA-256')
             requested = text(req.get('requestEvidence', ''), '对方索要简历的依据', required=False)
-            require(content == state['resume']['sha256'], 'RESUME_MISMATCH', '简历内容需绑定已确认原件的 SHA-256')
-            if not requested:
+            if not requested or target['platform'] == '51job':
                 already_sent = any(e['kind'] == 'resume' and e.get('status') == 'sent' for e in history)
-                require(not already_sent, 'ALREADY_SENT', '该会话已发送简历；再次发送需对方索要依据')
+                require(not already_sent, 'ALREADY_SENT', '已有简历发送记录，请核对平台进度')
                 if run['skill'] == 'followup':
                     outbound_seen = replied = False
                     for message in sorted(history, key=event_order):
@@ -725,16 +762,22 @@ def dispatch(state, req, root):
              'kind': kind, 'text': content, 'status': 'prepared', 'decisionId': did, 'decisionRevision': d.get('revision') if did else None, 'guarded': False}
         if kind == 'greet' and 'maxChars' in req:
             a['maxChars'] = max_chars
-        if kind == 'resume' and requested:
-            a['requestEvidence'] = requested
+        if kind == 'resume':
+            if resume_source == 'platform':
+                a['resumeSource'] = resume_source
+            if requested:
+                a['requestEvidence'] = requested
         attempts.append(a)
         return a
     if op in ('guard', 'finish'):
         a = next((a for a in state['attempts'] if a['id'] == req.get('attemptId')), None)
         require(a and a['runId'] == run['id'], 'ATTEMPT_MISMATCH', '外发尝试不属于本轮')
         if op == 'guard':
-            require(identity(req.get('target'), run['account']) == a['target'], 'TARGET_CHANGED', '当前页面目标改变')
+            require(identity(req.get('target'), run) == a['target'], 'TARGET_CHANGED', '当前页面目标改变')
             require(req.get('text') == a['text'], 'CONTENT_CHANGED', '最终内容改变，不能发送')
+            if a['kind'] == 'resume':
+                require(req.get('resumeSource', 'local') == a.get('resumeSource', 'local'),
+                        'RESUME_MISMATCH', '当前简历来源与准备时不同')
             result = guard(state, run, a)
             history = [e for e in state['events'] if same(e, a['target'])]
             require(not any(e['kind'] == 'observe' and e.get('observed') in TERMINAL for e in history),
@@ -744,7 +787,8 @@ def dispatch(state, req, root):
             if a['kind'] == 'nudge':
                 check_nudge(history)
             entry = boolean(req.get('entry', False), 'entry')
-            require(not entry or a['kind'] == 'greet', 'OUT_OF_SCOPE', '仅新招呼可登记首次沟通入口')
+            require(not entry or a['kind'] == 'greet' or a.get('resumeSource') == 'platform',
+                    'OUT_OF_SCOPE', '只能为首次沟通或账号内简历登记可能直接外发的入口')
             current = now()
             page_pace(state, run, current, OUTBOUND_INTERVAL_SECONDS, 'OUTBOUND_TOO_SOON')
             page = start_page(state, run, 'entry' if entry else 'send', current, attemptId=a['id'])

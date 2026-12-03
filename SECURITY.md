@@ -1,5 +1,5 @@
 # 安全说明
 
-使用前请了解[数据边界](references/protocol.md#数据边界)与[页面核验](references/boss.md)：前者说明权限和隐私限制，后者规定发送核对及异常处理。
+使用前请了解权限与隐私限制、发送核对和异常处理。[数据边界](references/protocol.md#数据边界) · [页面核验](references/browser.md)
 
 安全问题通过 GitHub Security 私密报告，附受影响版本、系统、脱敏复现及影响。若入口不可用，在 issue 中只询问私密联系方式，不公开简历、聊天、凭据或可利用细节，不用真实账号复现未授权发送。

@@ -6,8 +6,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = ('SKILL.md', 'LICENSE', 'NOTICE', 'agents/openai.yaml', 'scripts/job_mate.py',
-         'references/boss.md', 'references/greeting.md',
-         'references/protocol.md', 'references/report.md')
+         'references/51job.md', 'references/boss.md', 'references/browser.md', 'references/greeting.md',
+         'references/liepin.md', 'references/protocol.md', 'references/report.md', 'references/zhaopin.md')
 
 
 def build(out=None):

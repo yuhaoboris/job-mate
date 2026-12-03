@@ -114,6 +114,183 @@ class Workspace(unittest.TestCase):
         wrong = dict(self.target, account='other')
         self.assertProblem('ACCOUNT_MISMATCH', 'record', runId=self.run, target=wrong, kind='inbound', text='x')
 
+    def test_existing_boss_workspace_and_inflight_run_keep_their_platform(self):
+        self.begin()
+        with sqlite3.connect(self.root / 'job-mate.sqlite3') as connection:
+            data, = connection.execute('SELECT data FROM workspace').fetchone()
+            saved = json.loads(data)
+            del saved['platform'], saved['run']['platform']
+            connection.execute('UPDATE workspace SET data=?', (json.dumps(saved),))
+
+        self.assertEqual(self.call('snapshot')['platform'], 'boss')
+        self.screen()
+        self.assertIsInstance(self.prepare(), str)
+        self.call('end', runId=self.run)
+        self.assertProblem('PLATFORM_MISMATCH', 'begin', revision=self.call('snapshot')['revision'],
+                           skill='followup', platform='zhaopin', account='synthetic', accountEvidence='page')
+
+    def test_zhaopin_restriction_binds_the_workspace_before_login(self):
+        hold = self.call('restrict_access', platform='zhaopin', notice='Synthetic verification prompt')
+        snapshot = self.call('snapshot')
+        self.assertEqual(snapshot['platform'], 'zhaopin')
+        self.assertIsNone(snapshot['account'])
+        self.assertEqual(snapshot['accessRestriction'], hold['result'])
+        self.assertProblem('PLATFORM_MISMATCH', 'restrict_access', platform='boss', notice='Other platform')
+        self.assertProblem('PLATFORM_RESTRICTED', 'begin', revision=hold['revision'], platform='zhaopin',
+                           skill='followup', account='synthetic', accountEvidence='page')
+
+    def test_zhaopin_can_greet_and_apply_with_platform_resume_then_reconcile(self):
+        self.call('configure', revision=0, profile=self.profile)
+        self.begin(actions=['greet', 'resume'], platform='zhaopin')
+        target = dict(self.target, platform='zhaopin')
+        self.assertIsNone(self.call('snapshot')['resume'])
+        self.assertProblem('INVALID_TARGET', 'record', runId=self.run, kind='screen', target=self.target)
+        self.visit('detail')
+        self.screen(target=target, facts={'source': 'detail', 'activity': '在线'})
+        self.time.return_value += 60
+
+        greet = self.prepare(target=target, text='Use the platform greeting')
+        self.call('guard', runId=self.run, attemptId=greet, target=target, text='Use the platform greeting')
+        self.call('finish', runId=self.run, attemptId=greet, status='sent',
+                  evidence='New greeting bubble', actualText='Synthetic default greeting')
+        self.time.return_value += 60
+        resume_label = 'Online résumé · Synthetic update date'
+        application = self.prepare('resume', target=target, text=resume_label, resumeSource='platform')
+        request = dict(runId=self.run, attemptId=application, target=target, text=resume_label)
+        self.assertProblem('RESUME_MISMATCH', 'guard', **request)
+        self.call('guard', **request, resumeSource='platform')
+        self.call('finish', runId=self.run, attemptId=application, status='uncertain',
+                  evidence='Application button disappeared')
+        self.assertEqual(self.call('snapshot')['records'][0]['status'], 'uncertain')
+        progress = self.call('end', runId=self.run)['result']['searchProgress']
+        self.assertEqual((progress['sent'], progress['resumeSent']), (1, 0))
+        self.assertEqual(progress['visits']['detail']['loaded'], 1)
+
+        self.call('reconcile', attemptId=application, status='sent', evidence='Exact application in platform history')
+        self.assertEqual(self.call('snapshot')['lastSearch']['resumeSent'], 1)
+        self.begin(actions=['resume'], platform='zhaopin', targets=[target['threadKey']])
+        self.time.return_value += 2
+        self.assertProblem('INVALID_TARGET', 'reserve_visit', runId=self.run, kind='detail')
+        self.visit('detail', target=target)
+        self.screen(target=target)
+        self.assertProblem('ALREADY_SENT', 'prepare', runId=self.run, kind='resume', target=target,
+                           resumeSource='platform', text='Newer version of the online résumé')
+
+    def test_zhaopin_account_attachment_obeys_followup_history_and_request(self):
+        begin = dict(revision=0, skill='followup', platform='zhaopin', account='synthetic',
+                     accountEvidence='page', actions=['resume'])
+        self.assertProblem('NOT_AUTHORIZED', 'begin', **begin)
+        self.run = self.call('begin', **begin, authorizationEvidence='Synthetic permission')['result']['id']
+        target = dict(self.target, platform='zhaopin')
+        self.call('record', runId=self.run, kind='inbound', target=target, text='Could you send a résumé?')
+        resume = dict(runId=self.run, kind='resume', target=target, text='Example.pdf · Uploaded today',
+                      resumeSource='platform')
+        self.assertProblem('REPLY_REQUIRED', 'prepare', **resume)
+        attempt = self.call('prepare', **resume, requestEvidence='Could you send a résumé?')['result']
+        self.call('guard', runId=self.run, attemptId=attempt['id'], target=target,
+                  text=resume['text'], resumeSource='platform')
+        result = self.call('finish', runId=self.run, attemptId=attempt['id'], status='sent',
+                           evidence='New attachment card in the conversation')['result']
+        self.assertEqual((result['resumeSource'], result['status']), ('platform', 'sent'))
+
+    def test_51job_can_review_application_progress_without_allowing_chat(self):
+        begin = dict(revision=0, skill='followup', platform='51job', account='synthetic',
+                     accountEvidence='Synthetic account header')
+        self.assertProblem('OUT_OF_SCOPE', 'begin', **begin, actions=['reply'])
+        self.assertProblem('INVALID_INPUT', 'begin', **begin, noSend=True, actions=['reply'])
+        self.run = self.call('begin', **begin, noSend=True)['result']['id']
+        self.visit('browse')
+        target = dict(self.target, platform='51job')
+        self.call('record', runId=self.run, target=target, kind='observe', observed='info',
+                  note='Synthetic application viewed status')
+        self.assertProblem('NO_SEND', 'prepare', runId=self.run, kind='reply', target=target, text='Hello')
+        self.call('end', runId=self.run)
+
+        snapshot = self.call('snapshot')
+        self.assertFalse(snapshot['configured'])
+        configured = self.call('configure', revision=snapshot['revision'], profile=self.profile)
+        search = {**begin, 'skill': 'apply', 'revision': configured['revision']}
+        self.assertProblem('INVALID_INPUT', 'begin', **search, actions=['greet'])
+        readonly_search = self.call('begin', **search, noSend=True)
+        self.assertEqual(readonly_search['result']['actions'], [])
+
+    def test_51job_direct_application_is_counted_after_history_verification(self):
+        configured = self.call('configure', revision=0, profile=self.profile)
+        begin = dict(revision=configured['revision'], skill='apply', platform='51job', account='synthetic',
+                     accountEvidence='Synthetic account header', actions=['resume'])
+        self.assertProblem('NOT_AUTHORIZED', 'begin', **begin)
+        self.begin(actions=['resume'], platform='51job')
+        self.visit('detail')
+        target = dict(self.target, platform='51job', threadKey='job:12345')
+        self.screen(target, facts={'source': 'detail'})
+        resume = dict(runId=self.run, target=target, kind='resume', text='Synthetic online résumé')
+        self.assertProblem('INVALID_RESUME_SOURCE', 'prepare', **resume)
+        attempt = self.call('prepare', **resume, resumeSource='platform')['result']['id']
+        self.time.return_value += 60
+        self.call('guard', runId=self.run, attemptId=attempt, target=target, text=resume['text'],
+                  resumeSource='platform', entry=True)
+        self.call('finish', runId=self.run, attemptId=attempt, status='uncertain',
+                  evidence='Synthetic redirect to mobile chat QR')
+        results = self.call('end', runId=self.run)['result']['searchProgress']
+        self.assertEqual((results['sent'], results['resumeSent'], results['visits']['detail']['loaded']), (0, 0, 1))
+
+        self.begin(skill='followup', noSend=True, platform='51job')
+        self.time.return_value += 2
+        self.visit('browse')
+        self.call('end', runId=self.run)
+        self.call('reconcile', attemptId=attempt, status='sent',
+                  evidence='Synthetic new application row for job 12345 and matching résumé')
+        self.assertEqual(self.call('snapshot')['lastSearch']['resumeSent'], 1)
+
+        self.begin(actions=['resume'], platform='51job')
+        self.screen(target)
+        self.assertProblem('ALREADY_SENT', 'prepare', **{**resume, 'runId': self.run}, resumeSource='platform',
+                           requestEvidence='Synthetic request to apply again')
+
+    def test_liepin_counts_the_platform_greeting_after_history_settles(self):
+        self.begin(platform='liepin', actions=['greet'])
+        self.visit('detail')
+        target = dict(self.target, platform='liepin', threadKey='job:12345')
+        facts = {'source': 'detail', 'activity': '7分钟前在线'}
+        self.screen(target, facts=facts)
+        self.assertProblem('ACTIVITY_REQUIRED', 'prepare', runId=self.run, target=target,
+                           kind='greet', text='使用平台预设')
+        self.screen(target, facts={**facts, 'activityBasis': 'Synthetic activity label is within one day'})
+        greeting = self.prepare(target=target, text='使用平台预设')
+        self.time.return_value += 60
+        self.call('guard', runId=self.run, attemptId=greeting, target=target, text='使用平台预设', entry=True)
+        self.call('finish', runId=self.run, attemptId=greeting, status='sent',
+                  evidence='Synthetic sender bubble appeared after the chat history loaded',
+                  actualText='Synthetic automatic greeting')
+        self.assertProblem('ALREADY_CONTACTED', 'prepare', runId=self.run, target=target,
+                           kind='greet', text='Duplicate manual greeting')
+        progress = self.call('end', runId=self.run)['result']['searchProgress']
+        self.assertEqual((progress['sent'], progress['resumeSent']), (1, 0))
+        history = self.call('snapshot')['records'][0]['history']
+        self.assertEqual(history[-1]['text'], 'Synthetic automatic greeting')
+
+    def test_liepin_rechecks_online_resume_and_attachment_before_final_submission(self):
+        self.call('configure', revision=0, profile=self.profile)
+        self.begin(platform='liepin', actions=['resume'])
+        target = dict(self.target, platform='liepin', threadKey='job:12345')
+        self.screen(target, facts={'source': 'detail'})
+        resume = dict(runId=self.run, target=target, text='Default online résumé + Example.pdf')
+        self.assertProblem('INVALID_RESUME_SOURCE', 'prepare', **resume, kind='resume')
+        attempt = self.call('prepare', **resume, kind='resume', resumeSource='platform')['result']['id']
+        request = dict(**resume, attemptId=attempt, resumeSource='platform')
+
+        entry = self.call('guard', **request, entry=True)['result']['id']
+        self.call('finish_page', runId=self.run, pageActionId=entry, status='no_send',
+                  evidence='Synthetic attachment selection dialog is open')
+        self.assertProblem('OUTBOUND_TOO_SOON', 'guard', **request)
+        self.time.return_value += 60
+        self.assertProblem('CONTENT_CHANGED', 'guard', **{**request, 'text': 'A different attachment'})
+        self.call('guard', **request)
+        self.call('finish', runId=self.run, attemptId=attempt, status='sent',
+                  evidence='Synthetic application record for job 12345')
+        progress = self.call('end', runId=self.run)['result']['searchProgress']
+        self.assertEqual((progress['sent'], progress['resumeSent']), (0, 1))
+
     def test_qualified_screen_is_required(self):
         self.begin(); self.screen(result='pending')
         self.assertProblem('SCREEN_REQUIRED', 'prepare', runId=self.run, target=self.target, kind='greet', text='hello')
